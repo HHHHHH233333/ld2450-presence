@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>室内空间存在监测控制台</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+            <path d="M16.24 7.76a6 6 0 0 1 0 8.49" />
+            <path d="M7.76 16.24a6 6 0 0 1 0 -8.49" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            <path d="M4.93 19.07a10 10 0 0 1 0 -14.14" />
+          </svg>
+        </div>
+        <div>
+          <h1>室内空间存在监测</h1>
+          <p class="subtitle">HLK-LD2450 毫米波雷达 · RuView Wi-Fi 双模态融合</p>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <span id="sseBadge" class="pill pill-muted">连接中...</span>
+        <span id="topSerialPill" class="pill pill-subtle">--</span>
+        <button id="themeToggleBtn" class="btn btn-ghost" type="button" title="切换深浅色主题">☀ 浅色</button>
+        <button id="audioToggleBtn" class="btn btn-ghost" type="button">🔔 提示音：关</button>
+        <button id="radarInitBtn" class="btn btn-ghost" type="button" title="向雷达下发恢复出厂并重新激活多目标全区域模式">⚙ 重置雷达</button>
+        <button id="stopServerBtn" class="btn btn-danger" type="button">⏹ 停止服务</button>
+      </div>
+    </header>
+
+    <div class="workspace-grid">
+      <div class="stage-col">
+        <section id="presenceCard" class="card presence-card state-vacant">
+          <div class="presence-main">
+            <div class="presence-indicator">
+              <span class="pulse-ring"></span>
+              <span class="pulse-core"></span>
+            </div>
+            <div class="presence-copy">
+              <div class="label-sm">当前空间状态</div>
+              <div id="presenceLabel" class="presence-title">室内无人</div>
+              <div id="presenceSub" class="presence-sub">等待雷达或 Wi-Fi 感知活动目标</div>
+            </div>
+          </div>
+          <div class="presence-metrics">
+            <div class="metric-chip">
+              <span class="metric-label">总目标 (活动 / 保持)</span>
+              <strong id="targetCount">0</strong>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-label">连续有人时长</span>
+              <strong id="occupiedDuration">0.0s</strong>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-label">保持倒计时</span>
+              <strong id="holdRemaining">--</strong>
+            </div>
+          </div>
+        </section>
+
+        <section class="card radar-card">
+          <div class="card-header">
+            <div>
+              <h2>2D 毫米波雷达视野</h2>
+              <span class="header-hint">水平 ±60° · 探测纵深 0–7m</span>
+            </div>
+            <div class="radar-header-right">
+              <button id="drawExitZoneBtn" class="btn btn-ghost btn-sm" type="button" title="在雷达图上拖拽框选门口区域">⌖ 框选门口区</button>
+              <div class="legend">
+                <span><i class="lg-dot lg-t1"></i>目标1</span>
+                <span><i class="lg-dot lg-t2"></i>目标2</span>
+                <span><i class="lg-dot lg-t3"></i>目标3</span>
+                <span><i class="lg-dot lg-exit"></i>门口区</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="canvas-wrap">
+            <canvas id="radarCanvas"></canvas>
+          </div>
+
+          <div id="targetCards" class="target-cards">
+            <div class="empty-state">当前扇区内无运动目标（人员静坐时若处于保持期将维持有人状态）</div>
+          </div>
+        </section>
+      </div>
+
+      <aside class="side-col">
+        <section class="card wifi-card">
+          <div class="wifi-top">
+            <div>
+              <div class="label-sm">RuView Wi-Fi 空间感知 · 盲区补盲</div>
+              <div id="wifiMeta" class="wifi-meta">正在探测本机无线网卡...</div>
+            </div>
+            <span id="wifiBadge" class="pill pill-muted">检测中</span>
+          </div>
+
+          <div class="wifi-metrics">
+            <div class="mini-stat"><span>当前 RSSI</span><strong id="wifiRssi">--</strong></div>
+            <div class="mini-stat"><span>动态基线</span><strong id="wifiBaseline">--</strong></div>
+            <div class="mini-stat"><span>3s 峰峰值</span><strong id="wifiP2p">--</strong></div>
+            <div class="mini-stat"><span>波动指数</span><strong id="wifiScore">--</strong></div>
+          </div>
+
+          <div class="wifi-canvas-wrap">
+            <canvas id="wifiCanvas"></canvas>
+          </div>
+        </section>
+
+        <section class="card tabbed-card">
+          <div class="seg-tabs" role="tablist">
+            <button class="seg-tab active" type="button" data-tab="tab-config">参数配置</button>
+            <button class="seg-tab" type="button" data-tab="tab-events">进出时间线</button>
+            <button class="seg-tab" type="button" data-tab="tab-hardware">硬件诊断</button>
+          </div>
+
+          <div id="tab-config" class="tab-panel active">
+            <form id="configForm" class="config-form">
+              <div class="form-row two-col">
+                <label class="field">
+                  <span>运行模式</span>
+                  <select id="cfgMode">
+                    <option value="hardware">真实硬件 (CH340E)</option>
+                    <option value="simulator">模拟演示 (双人场景)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>串口选择</span>
+                  <div class="inline-port">
+                    <select id="cfgPort">
+                      <option value="AUTO">自动识别 CH340</option>
+                    </select>
+                    <button id="refreshPortsBtn" class="btn btn-icon" type="button" title="刷新串口">↻</button>
+                  </div>
+                </label>
+              </div>
+
+              <div class="switch-list">
+                <label class="switch-row">
+                  <div class="switch-copy">
+                    <strong>检测所有目标（全视野）</strong>
+                    <span>不限制自定义矩形坐标框，覆盖雷达全部探测区域</span>
+                  </div>
+                  <span class="switch">
+                    <input id="detectAllTargets" type="checkbox" checked />
+                    <span class="slider"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row">
+                  <div class="switch-copy">
+                    <strong>RuView Wi-Fi 盲区融合</strong>
+                    <span>借助 5GHz 信号波动感知 120° 雷达扇区外人员活动</span>
+                  </div>
+                  <span class="switch">
+                    <input id="wifiFusionEnabled" type="checkbox" checked />
+                    <span class="slider"></span>
+                  </span>
+                </label>
+
+                <label class="switch-row">
+                  <div class="switch-copy">
+                    <strong>门口快速离开判定</strong>
+                    <span>室内静止长保持，人员从门口区消失后快速清零</span>
+                  </div>
+                  <span class="switch">
+                    <input id="exitZoneEnabled" type="checkbox" />
+                    <span class="slider"></span>
+                  </span>
+                </label>
+              </div>
+
+              <fieldset id="roomZoneFields" class="fieldset hidden">
+                <legend>自定义房间监控区 (mm)</legend>
+                <div class="form-row two-col">
+                  <label class="field"><span>X 左边界</span><input id="roomXMin" type="number" step="100" min="-6000" max="6000" /></label>
+                  <label class="field"><span>X 右边界</span><input id="roomXMax" type="number" step="100" min="-6000" max="6000" /></label>
+                  <label class="field"><span>Y 近距离</span><input id="roomYMin" type="number" step="50" min="0" max="8000" /></label>
+                  <label class="field"><span>Y 远距离</span><input id="roomYMax" type="number" step="100" min="0" max="8000" /></label>
+                </div>
+              </fieldset>
+
+              <fieldset id="exitZoneFields" class="fieldset hidden">
+                <legend>门口离开区设置 (mm / 秒)</legend>
+                <div class="form-row two-col">
+                  <label class="field"><span>门口 X 左</span><input id="exitXMin" type="number" step="100" /></label>
+                  <label class="field"><span>门口 X 右</span><input id="exitXMax" type="number" step="100" /></label>
+                  <label class="field"><span>门口 Y 近</span><input id="exitYMin" type="number" step="100" /></label>
+                  <label class="field"><span>门口 Y 远</span><input id="exitYMax" type="number" step="100" /></label>
+                  <label class="field"><span>门口超时 (s)</span><input id="exitHoldSeconds" type="number" step="1" min="0" max="600" /></label>
+                  <label class="field"><span>室内保持 (s)</span><input id="stationaryHoldSeconds" type="number" step="5" min="1" max="7200" /></label>
+                </div>
+              </fieldset>
+
+              <div class="form-row three-col">
+                <label class="field">
+                  <span>静止保持 (秒)</span>
+                  <input id="holdSeconds" type="number" step="1" min="0" max="3600" />
+                </label>
+                <label class="field">
+                  <span>防抖帧数</span>
+                  <input id="enterFrames" type="number" step="1" min="1" max="50" />
+                </label>
+                <label class="field">
+                  <span>Wi-Fi 阈值 (dB)</span>
+                  <input id="wifiTriggerDb" type="number" step="0.1" min="0.5" max="10.0" />
+                </label>
+              </div>
+
+              <label class="field">
+                <span>状态变化 Webhook URL（可选）</span>
+                <input id="webhookUrl" type="url" placeholder="http://127.0.0.1:8123/api/webhook/..." />
+              </label>
+
+              <div class="form-actions">
+                <button class="btn btn-primary" type="submit">保存并应用配置</button>
+              </div>
+            </form>
+          </div>
+
+          <div id="tab-events" class="tab-panel">
+            <div id="eventList" class="event-list">
+              <div class="empty-state">暂无状态变更记录</div>
+            </div>
+          </div>
+
+          <div id="tab-hardware" class="tab-panel">
+            <div class="telemetry-header">
+              <span class="label-sm">CH340E 串口与雷达状态</span>
+              <span id="serialBadge" class="pill pill-muted">未连接</span>
+            </div>
+            <div class="telemetry-stats">
+              <div class="mini-stat"><span>端口</span><strong id="serialPort">--</strong></div>
+              <div class="mini-stat"><span>波特率</span><strong id="serialBaud">--</strong></div>
+              <div class="mini-stat"><span>实时帧率</span><strong id="serialFps">0.0 Hz</strong></div>
+              <div class="mini-stat"><span>有效帧数</span><strong id="serialFrames">0</strong></div>
+              <div class="mini-stat"><span>接收字节</span><strong id="serialBytes">0 B</strong></div>
+              <div class="mini-stat"><span>丢弃字节</span><strong id="serialDropped">0 B</strong></div>
+            </div>
+            <div class="hw-note-box">
+              <span>固件与工作模式</span>
+              <strong id="hardwareModeInfo">--</strong>
+            </div>
+            <div id="diagnosticBanner" class="diag-banner">正在初始化硬件连接...</div>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
