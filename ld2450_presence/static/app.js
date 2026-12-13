@@ -16,6 +16,9 @@
   let configHydrated = false;
   let audioEnabled = false;
   let lastOccupied = null;
+  let lastState = null;
+  let cachedEvents = [];
+  let majorEventsOnly = false;
   let eventSource = null;
   let serverStopped = false;
   let toastTimer = null;
@@ -143,30 +146,54 @@
     } catch (_) {}
   }
 
+  function formatRelativeTime(ts) {
+    if (!ts) return "";
+    const diff = Math.max(0, Math.round(Date.now() / 1000 - ts));
+    if (diff < 5) return "刚刚";
+    if (diff < 60) return `${diff}秒前`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
+    return `${Math.floor(diff / 3600)}小时前`;
+  }
+
   async function fetchEvents() {
     try {
       const res = await fetch("/api/events");
       const data = await res.json();
-      renderEvents(data.events || []);
+      cachedEvents = data.events || [];
+      renderEvents(cachedEvents);
     } catch (_) {}
   }
 
   function renderEvents(events) {
     const container = $("eventList");
-    if (!events.length) {
-      container.innerHTML = '<div class="empty-state">暂无状态变更记录</div>';
+    const filtered = majorEventsOnly
+      ? events.filter((ev) => ev.event === "ENTER" || ev.event === "EXIT")
+      : events;
+
+    $("eventSummaryHint").textContent = majorEventsOnly
+      ? `仅显示进出事件 (${filtered.length})`
+      : `全部状态变更 (${filtered.length})`;
+
+    if (!filtered.length) {
+      container.innerHTML = '<div class="empty-state">暂无匹配的状态变更记录</div>';
       return;
     }
-    container.innerHTML = events
+    container.innerHTML = filtered
       .slice(0, 40)
       .map(
-        (ev) => `
-        <div class="event-item">
-          <div>
-            <span class="event-tag tag-${ev.event}">${EVENT_LABELS[ev.event] || ev.event}</span>
-            <span>${ev.detail || ""}</span>
+        (ev, idx) => `
+        <div class="event-item${idx === 0 ? " is-latest" : ""}">
+          <div class="event-main">
+            <span class="event-dot dot-${ev.event}"></span>
+            <div>
+              <span class="event-tag tag-${ev.event}">${EVENT_LABELS[ev.event] || ev.event}</span>
+              <span class="event-detail">${ev.detail || ""}</span>
+            </div>
           </div>
-          <span class="event-time">${formatTime(ev.timestamp)}</span>
+          <div class="event-time-col">
+            <span class="event-time">${formatTime(ev.timestamp)}</span>
+            <span class="event-rel">${formatRelativeTime(ev.timestamp)}</span>
+          </div>
         </div>`
       )
       .join("");
@@ -249,9 +276,12 @@
 
     if (lastOccupied !== null && lastOccupied !== occ.occupied) {
       playChime(occ.occupied);
+    }
+    if (lastState !== null && lastState !== occ.state) {
       fetchEvents();
     }
     lastOccupied = occ.occupied;
+    lastState = occ.state;
 
     // Serial telemetry & dynamic topbar pill
     $("serialPort").textContent = ser.port || "--";
@@ -815,6 +845,13 @@
     $("exitYMax").value = Math.max(p1.yMm, p2.yMm);
     $("configForm").requestSubmit();
     showToast("门口区已框选并自动保存");
+  });
+
+  $("eventFilterBtn").addEventListener("click", () => {
+    majorEventsOnly = !majorEventsOnly;
+    $("eventFilterBtn").textContent = majorEventsOnly ? "仅看进出" : "全部状态";
+    $("eventFilterBtn").classList.toggle("btn-active", majorEventsOnly);
+    renderEvents(cachedEvents);
   });
 
   $("themeToggleBtn").addEventListener("click", () => {

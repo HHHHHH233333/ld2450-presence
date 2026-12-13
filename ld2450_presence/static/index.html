@@ -115,9 +115,8 @@
         </section>
 
         <section class="card tabbed-card">
-          <div class="seg-tabs" role="tablist">
+          <div class="seg-tabs two-tabs" role="tablist">
             <button class="seg-tab active" type="button" data-tab="tab-config">参数配置</button>
-            <button class="seg-tab" type="button" data-tab="tab-events">进出时间线</button>
             <button class="seg-tab" type="button" data-tab="tab-hardware">硬件诊断</button>
           </div>
 
@@ -225,12 +224,6 @@
             </form>
           </div>
 
-          <div id="tab-events" class="tab-panel">
-            <div id="eventList" class="event-list">
-              <div class="empty-state">暂无状态变更记录</div>
-            </div>
-          </div>
-
           <div id="tab-hardware" class="tab-panel">
             <div class="telemetry-header">
               <span class="label-sm">CH340E 串口与雷达状态</span>
@@ -249,6 +242,19 @@
               <strong id="hardwareModeInfo">--</strong>
             </div>
             <div id="diagnosticBanner" class="diag-banner">正在初始化硬件连接...</div>
+          </div>
+        </section>
+
+        <section class="card events-card">
+          <div class="card-header">
+            <div>
+              <h2>人员进出时间线</h2>
+              <span class="header-hint" id="eventSummaryHint">实时记录空间状态变化</span>
+            </div>
+            <button id="eventFilterBtn" class="btn btn-ghost btn-sm" type="button" title="切换显示全部状态或仅看进出事件">全部状态</button>
+          </div>
+          <div id="eventList" class="event-list">
+            <div class="empty-state">暂无状态变更记录</div>
           </div>
         </section>
       </aside>

@@ -294,6 +294,7 @@ class PresenceMonitorService:
         self._reconnect_requested = threading.Event()
         self._reinit_hardware_requested = threading.Event()
         self._sim_start = time.monotonic()
+        self._last_webhook_ts: float = 0.0
 
         self.wifi_collector = WindowsWlanCollector()
         self.wifi_analyzer = RuViewWifiAnalyzer()
@@ -366,21 +367,41 @@ class PresenceMonitorService:
 
         webhook = self.config.webhook_url
         if webhook and evt.get("event") in ("ENTER", "EXIT"):
-            threading.Thread(
-                target=self._send_webhook, args=(webhook, evt), daemon=True
-            ).start()
+            now_mono = time.monotonic()
+            if now_mono - self._last_webhook_ts >= 30.0:
+                self._last_webhook_ts = now_mono
+                threading.Thread(
+                    target=self._send_webhook, args=(webhook, evt), daemon=True
+                ).start()
 
     @staticmethod
     def _send_webhook(url: str, evt: dict[str, Any]) -> None:
         try:
-            data = json.dumps(evt, ensure_ascii=False).encode("utf-8")
+            if "qyapi.weixin.qq.com" in url:
+                ts_str = time.strftime(
+                    "%H:%M:%S", time.localtime(evt.get("timestamp", time.time()))
+                )
+                is_enter = evt.get("event") == "ENTER"
+                title = "### 🟢 室内有人进入" if is_enter else "### ⚪ 室内已无人"
+                content = (
+                    f"{title}\n"
+                    f"- **时间**：`{ts_str}`\n"
+                    f"- **详情**：{evt.get('detail', '')}"
+                )
+                body: dict[str, Any] = {
+                    "msgtype": "markdown",
+                    "markdown": {"content": content},
+                }
+            else:
+                body = evt
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             req = Request(
                 url,
                 data=data,
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urlopen(req, timeout=3.0):
+            with urlopen(req, timeout=4.0):
                 pass
         except Exception:
             pass

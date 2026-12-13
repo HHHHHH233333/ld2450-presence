@@ -415,6 +415,10 @@ h2 {
   margin-bottom: 14px;
 }
 
+.seg-tabs.two-tabs {
+  grid-template-columns: repeat(2, 1fr);
+}
+
 .seg-tab {
   border: none;
   background: transparent;
@@ -649,7 +653,8 @@ select:focus {
 .pill-subtle { background: var(--card); color: var(--muted); border: 1px solid var(--card-border); }
 
 .event-list {
-  max-height: 410px;
+  position: relative;
+  max-height: 290px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -666,13 +671,63 @@ select:focus {
 .event-item {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   padding: 9px 11px;
   background: var(--card-soft);
   border: 1px solid var(--card-border);
   border-radius: 11px;
   font-size: 0.81rem;
+}
+
+.event-item.is-latest {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.event-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.event-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+.dot-ENTER { background: var(--green); box-shadow: 0 0 8px rgba(52, 211, 153, 0.55); }
+.dot-RESUME_ACTIVE { background: var(--accent); }
+.dot-HOLD_START { background: var(--amber); }
+.dot-EXIT { background: var(--slate); }
+
+.event-detail {
+  color: var(--text);
+  line-height: 1.38;
+  word-break: break-word;
+}
+
+.event-time-col {
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.event-time {
+  display: block;
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.event-rel {
+  display: block;
+  color: var(--muted);
+  font-size: 0.7rem;
+  white-space: nowrap;
 }
 
 .event-tag {
