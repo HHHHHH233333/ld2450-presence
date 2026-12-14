@@ -203,6 +203,11 @@ def build_restart_module_cmd() -> bytes:
     return _build_command(0x00A3)
 
 
+def build_set_baudrate_cmd(baud_index: int = 7) -> bytes:
+    """Set LD2450 UART baudrate (0x00A1: 1=9600, ..., 7=256000)."""
+    return _build_command(0x00A1, int(baud_index).to_bytes(2, "little"))
+
+
 def extract_command_ack(
     buf: bytes | bytearray, expected_cmd: int
 ) -> tuple[bool, bytes] | None:

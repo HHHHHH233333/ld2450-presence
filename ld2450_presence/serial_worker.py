@@ -17,6 +17,7 @@ import serial
 import serial.tools.list_ports
 
 from .occupancy import OccupancyConfig, OccupancyEngine
+from .precision import DoorwayAutoLearner, PrecisionConfig, RadarPrecisionPipeline
 from .protocol import (
     FrameStreamParser,
     RadarTarget,
@@ -28,6 +29,7 @@ from .protocol import (
     build_query_zone_filter_cmd,
     build_read_firmware_cmd,
     build_restart_module_cmd,
+    build_set_baudrate_cmd,
     build_tracking_mode_cmd,
     extract_command_ack,
     parse_firmware_version,
@@ -180,8 +182,24 @@ def configure_radar_hardware(
         if q_zone is not None and q_zone[0] and len(q_zone[1]) >= 2:
             filter_type = int.from_bytes(q_zone[1][:2], "little")
             zone_disabled = filter_type == 0
+
+        if ser.baudrate != 256000:
+            baud_ack = send_cmd(build_set_baudrate_cmd(7), 0x00A1, timeout=0.35)
+            if baud_ack is not None and baud_ack[0]:
+                send_cmd(build_restart_module_cmd(), 0x00A3, timeout=0.35)
+                time.sleep(1.0)
+                ser.baudrate = 256000
+                ser.reset_input_buffer()
+                return {
+                    "configured": True,
+                    "tracking_mode": tracking_mode,
+                    "firmware": firmware,
+                    "zone_filter_disabled": zone_disabled,
+                    "note": f"多目标(最多3人) · 全区域无屏蔽 · 256000bps · {firmware}",
+                }
     finally:
-        send_cmd(build_end_config_cmd(), 0x00FE, timeout=0.3)
+        if ser.baudrate == 256000:
+            send_cmd(build_end_config_cmd(), 0x00FE, timeout=0.3)
         ser.reset_input_buffer()
 
     mode_label = "多目标(最多3人)" if tracking_mode == "multi" else tracking_mode
@@ -264,6 +282,7 @@ class PresenceMonitorService:
         self.preferred_port = preferred_port or "AUTO"
         self.baudrate = int(baudrate)
         self.config = OccupancyConfig()
+        self.precision_config = PrecisionConfig()
         self._load_persisted_config(
             override_mode=(mode if mode != "hardware" else None),
             override_port=(preferred_port if preferred_port != "AUTO" else None),
@@ -271,6 +290,8 @@ class PresenceMonitorService:
         )
 
         self.engine = OccupancyEngine(self.config)
+        self.precision = RadarPrecisionPipeline(self.precision_config)
+        self.doorway_learner = DoorwayAutoLearner()
         self.parser = FrameStreamParser()
         self.serial_status = SerialStatus(
             mode=self.mode,
@@ -285,6 +306,7 @@ class PresenceMonitorService:
             3: deque(maxlen=45),
         }
         self._trail_last_seen: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
+        self._smooth_state: dict[int, tuple[float, float, float]] = {}
         self._frame_times: deque[float] = deque(maxlen=100)
         self._events: deque[dict[str, Any]] = deque(maxlen=200)
         self._load_recent_events()
@@ -321,6 +343,9 @@ class PresenceMonitorService:
                     if "wifi_trigger_db" not in raw:
                         raw["wifi_trigger_db"] = 1.5
                     self.config = OccupancyConfig.from_dict(raw, self.config)
+                    self.precision_config = PrecisionConfig.from_dict(
+                        raw, self.precision_config
+                    )
                     if raw.get("mode") in ("hardware", "simulator"):
                         self.mode = raw["mode"]
                     if isinstance(raw.get("preferred_port"), str) and raw["preferred_port"]:
@@ -339,6 +364,7 @@ class PresenceMonitorService:
 
     def _save_config(self) -> None:
         payload = self.config.to_dict()
+        payload.update(self.precision_config.to_dict())
         payload["mode"] = self.mode
         payload["preferred_port"] = self.preferred_port
         payload["baudrate"] = self.baudrate
@@ -441,6 +467,60 @@ class PresenceMonitorService:
     def request_radar_reinit(self) -> None:
         self._reinit_hardware_requested.set()
 
+    def start_clutter_calibration(self, duration_sec: float = 6.0) -> dict[str, Any]:
+        with self._lock:
+            now_mono = time.monotonic()
+            self.precision.start_clutter_calibration(now_mono, duration_sec=duration_sec)
+            return self.precision.calibration_status(now_mono)
+
+    def clear_clutter_points(self) -> dict[str, Any]:
+        with self._lock:
+            self.precision.clear_clutter_points()
+            self.precision_config = self.precision.config
+            self._save_config()
+            return self.precision.calibration_status(time.monotonic())
+
+    def apply_learned_doorway(self) -> dict[str, Any]:
+        with self._lock:
+            rec = self.doorway_learner.get_recommendation()
+            zone = rec.get("suggested_zone")
+            if not rec.get("ready") or not isinstance(zone, dict):
+                return {"ok": False, "message": "进出样本不足（需至少 3 次进出），请正常走动后再试", "doorway_learner": rec}
+            new_cfg = OccupancyConfig.from_dict(
+                {"exit_zone_enabled": True, "exit_zone": zone}, self.config
+            )
+            self.config = new_cfg
+            self.engine.update_config(new_cfg)
+            self._save_config()
+            return {
+                "ok": True,
+                "message": f"已应用自动学习的门口区（置信度 {rec['confidence']}%）",
+                "config": self.get_state_snapshot()["config"],
+                "doorway_learner": rec,
+            }
+
+    def reset_learned_doorway(self) -> dict[str, Any]:
+        with self._lock:
+            self.doorway_learner.reset()
+            return {"ok": True, "message": "已重置门口学习样本", "doorway_learner": self.doorway_learner.get_recommendation()}
+
+    def reset_hold_anchors(self) -> dict[str, Any]:
+        with self._lock:
+            self.engine.hold_anchors.clear()
+            return {"ok": True, "message": "已清空静止驻留锚点，重新统计人数"}
+
+    def remove_hold_anchor(self, anchor_id: int) -> dict[str, Any]:
+        with self._lock:
+            before = len(self.engine.hold_anchors)
+            self.engine.hold_anchors = [
+                a for a in self.engine.hold_anchors if a.anchor_id != anchor_id
+            ]
+            removed = len(self.engine.hold_anchors) < before
+            return {
+                "ok": removed,
+                "message": "已移除该静止锚点" if removed else "未找到对应锚点",
+            }
+
     def _close_serial(self) -> None:
         if self._ser is not None:
             try:
@@ -484,8 +564,11 @@ class PresenceMonitorService:
                 "trails": trails,
                 "serial": self.serial_status.to_dict(),
                 "wifi": dict(self.latest_wifi),
+                "precision": self.precision.calibration_status(time.monotonic()),
+                "doorway_learner": self.doorway_learner.get_recommendation(),
                 "config": {
                     **self.config.to_dict(),
+                    **self.precision_config.to_dict(),
                     "mode": self.mode,
                     "preferred_port": self.preferred_port,
                     "baudrate": self.baudrate,
@@ -501,6 +584,10 @@ class PresenceMonitorService:
             new_cfg = OccupancyConfig.from_dict(payload, self.config)
             self.config = new_cfg
             self.engine.update_config(new_cfg)
+
+            new_prec = PrecisionConfig.from_dict(payload, self.precision_config)
+            self.precision_config = new_prec
+            self.precision.update_config(new_prec)
 
             mode_changed = False
             port_changed = False
@@ -532,6 +619,7 @@ class PresenceMonitorService:
                     dq.clear()
                 self._frame_times.clear()
                 self.engine.reset()
+                self.precision.reset()
                 self.wifi_analyzer.reset()
                 self._sim_start = time.monotonic()
                 self._reconnect_requested.set()
@@ -553,9 +641,49 @@ class PresenceMonitorService:
             self._frame_times.popleft()
         self.serial_status.fps = len(self._frame_times) / 2.0
 
+    def _smooth_targets(
+        self, targets: list[RadarTarget], now_mono: float
+    ) -> list[RadarTarget]:
+        """Adaptive EMA smoothing: strong jitter suppression when still, fast follow when moving."""
+        smoothed: list[RadarTarget] = []
+        active_slots = {t.slot for t in targets}
+        for slot in (1, 2, 3):
+            if slot not in active_slots and slot in self._smooth_state:
+                if now_mono - self._smooth_state[slot][2] > 1.5:
+                    del self._smooth_state[slot]
+
+        for t in targets:
+            prev = self._smooth_state.get(t.slot)
+            if prev is None or (now_mono - prev[2] > 1.5):
+                sx, sy = float(t.x_mm), float(t.y_mm)
+            else:
+                alpha = 0.72 if abs(t.speed_cms) >= 20 else 0.28
+                sx = alpha * t.x_mm + (1.0 - alpha) * prev[0]
+                sy = alpha * t.y_mm + (1.0 - alpha) * prev[1]
+            self._smooth_state[t.slot] = (sx, sy, now_mono)
+            rx, ry = int(round(sx)), int(round(sy))
+            smoothed.append(
+                RadarTarget(
+                    slot=t.slot,
+                    x_mm=rx,
+                    y_mm=ry,
+                    speed_cms=t.speed_cms,
+                    resolution_mm=t.resolution_mm,
+                    distance_mm=int(round(math.hypot(rx, ry))),
+                    angle_deg=round(math.degrees(math.atan2(rx, ry)), 1),
+                )
+            )
+        return smoothed
+
     def _record_targets(
         self, targets: list[RadarTarget], now_wall: float, now_mono: float
     ) -> None:
+        was_calibrating = self.precision._calibrating_until > 0.0
+        targets = self.precision.process(targets, now_mono)
+        self.doorway_learner.update(targets, now_mono)
+        if was_calibrating and self.precision._calibrating_until == 0.0:
+            self.precision_config = self.precision.config
+            self._save_config()
         self.latest_targets = targets
         active_slots = {t.slot for t in targets}
         for t in targets:
@@ -575,7 +703,12 @@ class PresenceMonitorService:
         self.serial_status.last_frame_ts = now_wall
 
         wifi_motion = bool(self.latest_wifi.get("motion_active", False))
-        evt = self.engine.update(targets, now_wall, wifi_motion=wifi_motion)
+        evt = self.engine.update(
+            targets,
+            now_wall,
+            wifi_motion=wifi_motion,
+            track_velocities=self.precision.get_track_velocities(),
+        )
         if evt is not None:
             self._append_event(evt)
 
@@ -707,6 +840,7 @@ class PresenceMonitorService:
                             )
                             active_baud = detect_working_baudrate(ser, self.baudrate)
                             hw_info = configure_radar_hardware(ser)
+                            active_baud = ser.baudrate
                             self._ser = ser
                             with self._lock:
                                 self.parser.reset()
@@ -781,6 +915,15 @@ class PresenceMonitorService:
                         with self._lock:
                             self._update_fps(now_mono)
                             if (
+                                self.serial_status.valid_frames > 0
+                                and self.serial_status.last_frame_ts is not None
+                                and now_wall - self.serial_status.last_frame_ts > 8.0
+                            ):
+                                self.serial_status.diagnostic = (
+                                    "雷达数据流中断超过 8 秒（看门狗触发），正在自动重连串口..."
+                                )
+                                self._reconnect_requested.set()
+                            elif (
                                 self.serial_status.connected_at is not None
                                 and now_mono - self.serial_status.connected_at > 3.0
                                 and self.serial_status.bytes_received == 0

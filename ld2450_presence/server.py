@@ -140,6 +140,43 @@ class PresenceRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "message": "已下发多目标全区域重设指令"})
             return
 
+        if path == "/api/clutter_calibrate":
+            status = service.start_clutter_calibration(duration_sec=6.0)
+            self._send_json({"ok": True, "precision": status, "message": "已启动 6 秒空房底噪学习，请保持房间无人"})
+            return
+
+        if path == "/api/clutter_clear":
+            status = service.clear_clutter_points()
+            self._send_json({"ok": True, "precision": status, "message": "已清除静态干扰屏蔽点"})
+            return
+
+        if path == "/api/doorway_apply":
+            res = service.apply_learned_doorway()
+            self._send_json(res)
+            return
+
+        if path == "/api/doorway_reset":
+            res = service.reset_learned_doorway()
+            self._send_json(res)
+            return
+
+        if path == "/api/reset_anchors":
+            res = service.reset_hold_anchors()
+            self._send_json(res)
+            return
+
+        if path == "/api/remove_anchor":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                payload = json.loads(raw.decode("utf-8"))
+                anchor_id = int(payload.get("anchor_id", -1))
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
+            self._send_json(service.remove_hold_anchor(anchor_id))
+            return
+
         if path == "/api/shutdown":
             self._send_json({"ok": True, "message": "服务正在停止，串口已释放"})
             srv = self.server

@@ -26,6 +26,65 @@
   let dragStartPx = null;
   let dragCurrentPx = null;
   let lastRadarGeom = null;
+  let autoDoorState = null;
+
+  // 60fps smooth interpolation state & spatial activity heatmap
+  const animTargets = new Map();
+  let lastAnimTs = 0;
+  let heatmapEnabled = false;
+  const HM_COLS = 48;
+  const HM_ROWS = 30;
+  const HM_CELL_MM = 250;
+  const heatmapGrid = new Float32Array(HM_COLS * HM_ROWS);
+  let heatmapMaxVal = 1.0;
+
+  function accumulateHeatmap(targets) {
+    if (!targets || !targets.length) return;
+    for (const t of targets) {
+      const cx = Math.floor((t.x_mm + 6000) / HM_CELL_MM);
+      const cy = Math.floor(t.y_mm / HM_CELL_MM);
+      for (let dy = -1; dy <= 1; dy++) {
+        const ry = cy + dy;
+        if (ry < 0 || ry >= HM_ROWS) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const rx = cx + dx;
+          if (rx < 0 || rx >= HM_COLS) continue;
+          const weight = dx === 0 && dy === 0 ? 1.0 : 0.35;
+          const idx = ry * HM_COLS + rx;
+          const next = Math.min(300.0, heatmapGrid[idx] + weight);
+          heatmapGrid[idx] = next;
+          if (next > heatmapMaxVal) heatmapMaxVal = next;
+        }
+      }
+    }
+  }
+
+  function clearHeatmap() {
+    heatmapGrid.fill(0);
+    heatmapMaxVal = 1.0;
+  }
+
+  function syncAnimTargets(snap) {
+    const rows = buildDisplayTargets(snap);
+    const aliveKeys = new Set();
+    for (const t of rows) {
+      const key =
+        t.track_status === "HOLD" && t.anchor_id
+          ? `hold_${t.anchor_id}`
+          : `slot_${t.slot}_${t.track_status}`;
+      aliveKeys.add(key);
+      const existing = animTargets.get(key);
+      if (existing) {
+        existing.tx = t.x_mm;
+        existing.ty = t.y_mm;
+      } else {
+        animTargets.set(key, { rx: t.x_mm, ry: t.y_mm, tx: t.x_mm, ty: t.y_mm });
+      }
+    }
+    for (const key of animTargets.keys()) {
+      if (!aliveKeys.has(key)) animTargets.delete(key);
+    }
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -199,6 +258,26 @@
       .join("");
   }
 
+  function syncExitModeUI() {
+    const enabled = $("exitZoneEnabled").checked;
+    const side = $("exitSide") ? $("exitSide").value : "zone";
+    const isZone = side === "zone";
+    const isAngle = side === "left" || side === "right";
+    $("exitZoneFields").classList.toggle("hidden", !enabled);
+    if ($("exitRectGroup")) {
+      $("exitRectGroup").classList.toggle("hidden", !isZone);
+      $("exitRectGroup").style.display = isZone ? "" : "none";
+    }
+    if ($("exitAngleField")) {
+      $("exitAngleField").classList.toggle("hidden", !isAngle);
+      $("exitAngleField").style.display = isAngle ? "" : "none";
+    }
+    if ($("drawExitZoneBtn")) {
+      $("drawExitZoneBtn").classList.toggle("hidden", !(enabled && isZone));
+      $("drawExitZoneBtn").style.display = enabled && isZone ? "" : "none";
+    }
+  }
+
   function hydrateConfigForm(cfg) {
     if (!cfg) return;
     $("cfgMode").value = cfg.mode || "hardware";
@@ -215,18 +294,48 @@
     $("wifiFusionEnabled").checked = cfg.wifi_fusion_enabled !== false;
     $("wifiTriggerDb").value = cfg.wifi_trigger_db ?? 1.5;
     $("exitZoneEnabled").checked = Boolean(cfg.exit_zone_enabled);
+    if ($("exitSide")) $("exitSide").value = cfg.exit_side || "zone";
+    if ($("exitSideAngle")) $("exitSideAngle").value = cfg.exit_side_angle_deg ?? 45;
     $("exitXMin").value = cfg.exit_zone.x_min_mm;
     $("exitXMax").value = cfg.exit_zone.x_max_mm;
     $("exitYMin").value = cfg.exit_zone.y_min_mm;
     $("exitYMax").value = cfg.exit_zone.y_max_mm;
     $("exitHoldSeconds").value = cfg.exit_hold_seconds;
     $("stationaryHoldSeconds").value = cfg.stationary_hold_seconds;
+    $("stationaryHoldSeconds").disabled = false;
+    if ($("doorwayEntryConservation")) {
+      $("doorwayEntryConservation").checked = cfg.doorway_entry_conservation !== false;
+    }
     $("webhookUrl").value = cfg.webhook_url || "";
-    $("exitZoneFields").classList.toggle("hidden", !cfg.exit_zone_enabled);
+    syncExitModeUI();
+    if ($("kalmanEnabled")) {
+      $("kalmanEnabled").checked = cfg.kalman_enabled !== false;
+      if ($("mirrorX")) $("mirrorX").checked = cfg.mirror_x !== false;
+      $("mountYawDeg").value = cfg.mount_yaw_deg ?? 0;
+      $("mountOffsetX").value = cfg.mount_offset_x_mm ?? 0;
+      $("mountOffsetY").value = cfg.mount_offset_y_mm ?? 0;
+    }
   }
 
   function updateStatusUI(snap) {
     latestSnapshot = snap;
+    if (snap.precision && $("clutterStatusHint")) {
+      const p = snap.precision;
+      if (p.calibrating) {
+        $("clutterStatusHint").textContent = `⏳ 正在学习空房底噪（剩余 ${p.remaining_seconds}s，请保持无人）`;
+      } else {
+        $("clutterStatusHint").textContent = `静态屏蔽点：${p.clutter_point_count} 个 · 已滤除鬼影 ${p.filtered_clutter} / 合并分裂 ${p.merged_splits}`;
+      }
+    }
+    if (snap.doorway_learner && $("doorwayLearnHint")) {
+      const dl = snap.doorway_learner;
+      if (dl.ready && dl.suggested_zone) {
+        const z = dl.suggested_zone;
+        $("doorwayLearnHint").textContent = `✅ 已学习到门口（置信度 ${dl.confidence}%，样本 ${dl.sample_count}）：X(${z.x_min_mm}~${z.x_max_mm}) Y(${z.y_min_mm}~${z.y_max_mm})`;
+      } else {
+        $("doorwayLearnHint").textContent = `门口自动学习中：已采集 ${dl.sample_count || 0} 个进出样本（需至少 3 次进出）`;
+      }
+    }
     const occ = snap.occupancy;
     const ser = snap.serial;
     const card = $("presenceCard");
@@ -242,15 +351,19 @@
         $("presenceLabel").textContent = "室内有人（Wi-Fi 盲区感知到活动）";
         $("presenceSub").textContent =
           "雷达扇区内无运动目标，但 Wi-Fi 捕捉到室内信号扰动";
+      } else if (occ.crowd_saturated) {
+        $("presenceLabel").textContent = `室内至少 ${Math.max(totalCnt, 3)}+ 人（3+ 人同时活跃）`;
+        $("presenceSub").textContent =
+          `雷达 3 个动态通道已满载（活动中 3+ / 保持 ${holdCnt}），可能有更多人在同时移动`;
       } else if (occ.detection_modality === "dual_fusion") {
         $("presenceLabel").textContent = `室内有人（雷达 ${totalCnt} 人 + Wi-Fi 波动活跃）`;
         $("presenceSub").textContent =
           "毫米波定位与 Wi-Fi 全屋波动同时活跃（可能含扇区外人员活动）";
       } else {
-        $("presenceLabel").textContent = `室内有人（检测到 ${totalCnt} 个目标）`;
+        $("presenceLabel").textContent = `室内共有 ${totalCnt} 人`;
         $("presenceSub").textContent =
           holdCnt > 0
-            ? `活动中 ${activeCnt} 人，静止保持 ${holdCnt} 人`
+            ? `活动中 ${activeCnt} 人，静止保持 ${holdCnt} 人（未从门口离开不抹除）`
             : `正在实时追踪 ${activeCnt} 个活动目标`;
       }
       $("holdRemaining").textContent = "--";
@@ -263,7 +376,10 @@
       $("presenceSub").textContent = occ.last_disappear_in_exit_zone
         ? "目标在门口区消失，等待快速离开确认"
         : "目标当前静止或暂离扇区，正在维持有人状态";
-      $("holdRemaining").textContent = `${occ.hold_remaining_seconds.toFixed(1)}s`;
+      $("holdRemaining").textContent =
+        occ.infinite_hold || occ.hold_remaining_seconds < 0
+          ? "需从门口离开"
+          : `${occ.hold_remaining_seconds.toFixed(1)}s`;
     } else {
       card.classList.add("state-vacant");
       $("presenceLabel").textContent = "室内无人";
@@ -271,7 +387,9 @@
       $("holdRemaining").textContent = "--";
     }
 
-    $("targetCount").textContent = `${totalCnt} (${activeCnt} / ${holdCnt})`;
+    $("targetCount").textContent = occ.crowd_saturated
+      ? `${Math.max(totalCnt, 3)}+ (3+ / ${holdCnt})`
+      : `${totalCnt} (${activeCnt} / ${holdCnt})`;
     $("occupiedDuration").textContent = `${occ.occupied_duration_seconds.toFixed(1)}s`;
 
     if (lastOccupied !== null && lastOccupied !== occ.occupied) {
@@ -322,8 +440,10 @@
     }
 
     renderTargetCards(snap);
-    drawRadar(snap);
+    accumulateHeatmap(snap.targets || []);
+    syncAnimTargets(snap);
     updateWifiUI(snap.wifi || {});
+    stepAutoDoorCalibration(snap);
   }
 
   function updateWifiUI(wifi) {
@@ -464,20 +584,25 @@
 
   function buildDisplayTargets(snap) {
     const tracked = (snap.occupancy && snap.occupancy.tracked_targets) || [];
-    const bySlot = new Map();
+    const seenSlots = new Set();
+    const out = [];
     for (const t of tracked) {
-      bySlot.set(t.slot, t);
+      if (t.track_status === "ACTIVE") {
+        seenSlots.add(t.slot);
+      }
+      out.push(t);
     }
     for (const raw of snap.targets || []) {
-      if (!bySlot.has(raw.slot)) {
-        bySlot.set(raw.slot, {
+      if (!seenSlots.has(raw.slot)) {
+        seenSlots.add(raw.slot);
+        out.push({
           ...raw,
           track_status: "RAW_OUT_OF_ZONE",
           hold_remaining_seconds: 0,
         });
       }
     }
-    return Array.from(bySlot.values()).sort((a, b) => a.slot - b.slot);
+    return out;
   }
 
   function renderTargetCards(snap) {
@@ -489,19 +614,29 @@
       return;
     }
     container.innerHTML = rows
-      .map((t) => {
-        const color = TARGET_COLORS[t.slot] || "#38bdf8";
+      .map((t, idx) => {
+        const isHold = t.track_status === "HOLD";
+        const displayNum = idx + 1;
+        const color = isHold ? "#f59e0b" : "#38bdf8";
+        const title = `目标 ${displayNum}`;
         let statusTag = '<span class="pill pill-ok">活动中</span>';
-        if (t.track_status === "HOLD") {
-          statusTag = `<span class="pill pill-warn">静止保持 ${Number(t.hold_remaining_seconds || 0).toFixed(0)}s</span>`;
+        if (isHold) {
+          statusTag =
+            Number(t.hold_remaining_seconds) < 0
+              ? '<span class="pill pill-warn">室内保持中</span>'
+              : `<span class="pill pill-warn">静止保持 ${Number(t.hold_remaining_seconds || 0).toFixed(0)}s</span>`;
         } else if (t.track_status === "RAW_OUT_OF_ZONE") {
           statusTag = '<span class="pill pill-muted">监控区外</span>';
         }
+        const removeBtn =
+          isHold && t.anchor_id
+            ? `<button type="button" class="btn btn-ghost btn-sm remove-anchor-btn" data-anchor-id="${t.anchor_id}" title="单独移除此静止锚点" style="padding:1px 6px;margin-left:6px;line-height:1.2;">×</button>`
+            : "";
         return `
         <div class="target-chip">
           <div class="target-chip-head">
-            <span><i class="lg-dot" style="background:${color}"></i>目标 ${t.slot}</span>
-            ${statusTag}
+            <span><i class="lg-dot" style="background:${color}"></i>${title}</span>
+            <span style="display:inline-flex;align-items:center;">${statusTag}${removeBtn}</span>
           </div>
           <div class="target-chip-body">
             <div>距离 / 方位<strong>${(t.distance_mm / 1000).toFixed(2)} m · ${t.angle_deg}°</strong></div>
@@ -555,6 +690,39 @@
     ctx.fillStyle = sectorGrad;
     ctx.fill();
 
+    // Optional spatial activity heatmap clipped cleanly inside the ±60° sector
+    if (heatmapEnabled && heatmapMaxVal > 1.0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(originX, originY);
+      ctx.arc(originX, originY, maxRadiusPx, -Math.PI * 0.8333, -Math.PI * 0.1667);
+      ctx.closePath();
+      ctx.clip();
+      const cellPx = HM_CELL_MM * scale;
+      const denom = Math.max(4.0, heatmapMaxVal);
+      for (let ry = 0; ry < HM_ROWS; ry++) {
+        for (let rx = 0; rx < HM_COLS; rx++) {
+          const val = heatmapGrid[ry * HM_COLS + rx];
+          if (val < 0.6) continue;
+          const ratio = Math.min(1.0, val / denom);
+          const xMm = -6000 + (rx + 0.5) * HM_CELL_MM;
+          const yMm = (ry + 0.5) * HM_CELL_MM;
+          const [cx, cy] = toPx(xMm, yMm);
+          const rad = Math.max(8, cellPx * 1.45);
+          const hue = Math.round(205 - ratio * 195); // cyan -> green -> amber -> red
+          const alpha = 0.08 + ratio * 0.42;
+          const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+          g.addColorStop(0, `hsla(${hue}, 92%, 56%, ${alpha.toFixed(3)})`);
+          g.addColorStop(1, `hsla(${hue}, 92%, 56%, 0)`);
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
     // Grid arcs (1m..7m)
     ctx.strokeStyle = theme.gridLine;
     ctx.fillStyle = theme.gridText;
@@ -598,17 +766,79 @@
       ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
     }
 
-    // Optional exit zone rectangle
-    if (snap.config && snap.config.exit_zone_enabled && snap.config.exit_zone) {
-      const ez = snap.config.exit_zone;
-      const [x1, y1] = toPx(ez.x_min_mm, ez.y_max_mm);
-      const [x2, y2] = toPx(ez.x_max_mm, ez.y_min_mm);
-      ctx.fillStyle = "rgba(251, 191, 36, 0.11)";
-      ctx.strokeStyle = "rgba(251, 191, 36, 0.8)";
+    // Optional exit boundary (custom rectangle OR left/right scan-line sector OR far edge)
+    if (snap.config && snap.config.exit_zone_enabled) {
+      const side = snap.config.exit_side || "zone";
+      const thr = Number(snap.config.exit_side_threshold_mm ?? 1800);
+      const angDeg = Number(snap.config.exit_side_angle_deg ?? 45);
+      ctx.fillStyle = "rgba(251, 191, 36, 0.14)";
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.9)";
+      ctx.lineWidth = 2;
       ctx.setLineDash([6, 4]);
-      ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      if (side === "left") {
+        const rPx = 7000 * scale;
+        const aOuter = -Math.PI / 2 - (60 * Math.PI) / 180;
+        const aInner = -Math.PI / 2 - (angDeg * Math.PI) / 180;
+        ctx.beginPath();
+        ctx.moveTo(originX, originY);
+        ctx.arc(originX, originY, rPx, aOuter, aInner, false);
+        ctx.closePath();
+        ctx.fill();
+        const [lx, ly] = toPx(7000 * Math.sin((-angDeg * Math.PI) / 180), 7000 * Math.cos((-angDeg * Math.PI) / 180));
+        ctx.beginPath();
+        ctx.moveTo(originX, originY);
+        ctx.lineTo(lx, ly);
+        ctx.stroke();
+      } else if (side === "right") {
+        const rPx = 7000 * scale;
+        const aInner = -Math.PI / 2 + (angDeg * Math.PI) / 180;
+        const aOuter = -Math.PI / 2 + (60 * Math.PI) / 180;
+        ctx.beginPath();
+        ctx.moveTo(originX, originY);
+        ctx.arc(originX, originY, rPx, aInner, aOuter, false);
+        ctx.closePath();
+        ctx.fill();
+        const [rx, ry] = toPx(7000 * Math.sin((angDeg * Math.PI) / 180), 7000 * Math.cos((angDeg * Math.PI) / 180));
+        ctx.beginPath();
+        ctx.moveTo(originX, originY);
+        ctx.lineTo(rx, ry);
+        ctx.stroke();
+      } else if (side === "far") {
+        const [x1, y1] = toPx(-6000, 7500);
+        const [x2, y2] = toPx(6000, thr);
+        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+        ctx.beginPath();
+        ctx.moveTo(x1, y2);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      } else if (snap.config.exit_zone) {
+        const ez = snap.config.exit_zone;
+        const [x1, y1] = toPx(ez.x_min_mm, ez.y_max_mm);
+        const [x2, y2] = toPx(ez.x_max_mm, ez.y_min_mm);
+        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      }
       ctx.setLineDash([]);
+    }
+
+    // Learned static clutter suppression zones
+    const clutterPts =
+      (snap.config && snap.config.clutter_suppression_enabled !== false && snap.config.clutter_points) || [];
+    for (const cp of clutterPts) {
+      const [cx, cy] = toPx(cp.x_mm, cp.y_mm);
+      const rPx = Math.max(8, (cp.radius_mm || 350) * scale);
+      ctx.fillStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.55)";
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+      ctx.font = "10px Segoe UI, Microsoft YaHei, sans-serif";
+      ctx.fillText("屏蔽", cx - 10, cy + 3);
     }
 
     // Radar origin
@@ -636,14 +866,24 @@
       ctx.globalAlpha = 1.0;
     }
 
-    // Draw tracked + raw targets
+    // Draw tracked + raw targets (60fps interpolated positions + soft breathing halo)
     const displayTargets = buildDisplayTargets(snap);
-    for (const t of displayTargets) {
-      const [px, py] = toPx(t.x_mm, t.y_mm);
-      const color = TARGET_COLORS[t.slot] || "#38bdf8";
-      let badgeText = `T${t.slot} · ${(t.distance_mm / 1000).toFixed(2)}m`;
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.0045);
+    displayTargets.forEach((t, idx) => {
+      const key =
+        t.track_status === "HOLD" && t.anchor_id
+          ? `hold_${t.anchor_id}`
+          : `slot_${t.slot}_${t.track_status}`;
+      const anim = animTargets.get(key);
+      const renderX = anim ? anim.rx : t.x_mm;
+      const renderY = anim ? anim.ry : t.y_mm;
+      const [px, py] = toPx(renderX, renderY);
+      const isHold = t.track_status === "HOLD";
+      const displayNum = idx + 1;
+      const color = isHold ? "#f59e0b" : "#38bdf8";
+      let badgeText = `目标 ${displayNum} · ${(t.distance_mm / 1000).toFixed(2)}m`;
 
-      if (t.track_status === "HOLD") {
+      if (isHold) {
         ctx.strokeStyle = "#f59e0b";
         ctx.lineWidth = 2;
         ctx.setLineDash([4, 3]);
@@ -651,13 +891,16 @@
         ctx.arc(px, py, 12, 0, Math.PI * 2);
         ctx.stroke();
         ctx.setLineDash([]);
-        badgeText = `T${t.slot} · 保持 ${Number(t.hold_remaining_seconds || 0).toFixed(0)}s`;
+        badgeText =
+          Number(t.hold_remaining_seconds) < 0
+            ? `目标 ${displayNum} · 室内保持`
+            : `目标 ${displayNum} · 保持 ${Number(t.hold_remaining_seconds || 0).toFixed(0)}s`;
       } else {
-        // Soft halo
+        // Smooth breathing pulse halo
         ctx.fillStyle = color;
-        ctx.globalAlpha = 0.2;
+        ctx.globalAlpha = 0.14 + 0.12 * pulse;
         ctx.beginPath();
-        ctx.arc(px, py, 14, 0, Math.PI * 2);
+        ctx.arc(px, py, 13 + 5 * pulse, 0, Math.PI * 2);
         ctx.fill();
         ctx.globalAlpha = 1.0;
 
@@ -685,19 +928,31 @@
       ctx.stroke();
       ctx.fillStyle = theme.labelText;
       ctx.fillText(badgeText, bx + 7, by + 13.5);
-    }
+    });
 
     // Live drag-to-select doorway preview
     if (isDrawingExitZone) {
+      let hint = "按住左键拖拽框选门口（10mm 精度，ESC 取消）";
+      if (dragStartPx && dragCurrentPx) {
+        const p1 = pxToRadarMm(dragStartPx.x, dragStartPx.y);
+        const p2 = pxToRadarMm(dragCurrentPx.x, dragCurrentPx.y);
+        if (p1 && p2) {
+          hint = `X: ${Math.min(p1.xMm, p2.xMm)}~${Math.max(p1.xMm, p2.xMm)} mm | Y: ${Math.min(p1.yMm, p2.yMm)}~${Math.max(p1.yMm, p2.yMm)} mm`;
+        }
+      } else if (dragCurrentPx) {
+        const cur = pxToRadarMm(dragCurrentPx.x, dragCurrentPx.y);
+        if (cur) hint = `当前指针: X=${cur.xMm} mm, Y=${cur.yMm} mm`;
+      }
+      ctx.font = "600 11px Segoe UI, Microsoft YaHei, sans-serif";
+      const hw = Math.max(280, ctx.measureText(hint).width + 24);
       ctx.fillStyle = theme.labelBg;
       ctx.strokeStyle = "rgba(251, 191, 36, 0.65)";
       ctx.lineWidth = 1;
-      drawRoundRect(ctx, 12, 12, 290, 26, 8);
+      drawRoundRect(ctx, 12, 12, hw, 26, 8);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = "#fbbf24";
-      ctx.font = "600 11px Segoe UI, Microsoft YaHei, sans-serif";
-      ctx.fillText("按住鼠标左键拖拽框选门口位置（ESC 取消）", 22, 29);
+      ctx.fillText(hint, 22, 29);
 
       if (dragStartPx && dragCurrentPx) {
         const rx = Math.min(dragStartPx.x, dragCurrentPx.x);
@@ -790,14 +1045,148 @@
   function pxToRadarMm(px, py) {
     if (!lastRadarGeom) return null;
     const { originX, originY, scale } = lastRadarGeom;
-    const snap50 = (v) => Math.round(v / 50) * 50;
-    const xMm = Math.max(-6000, Math.min(6000, snap50((px - originX) / scale)));
-    const yMm = Math.max(0, Math.min(7500, snap50((originY - py) / scale)));
+    const snap10 = (v) => Math.round(v / 10) * 10;
+    const xMm = Math.max(-6000, Math.min(6000, snap10((px - originX) / scale)));
+    const yMm = Math.max(0, Math.min(7500, snap10((originY - py) / scale)));
     return { xMm, yMm };
+  }
+
+  function stepAutoDoorCalibration(snap) {
+    if (!autoDoorState) return;
+    const now = Date.now();
+    const rawTargets = snap.targets || [];
+    if (rawTargets.length > 0) {
+      const t = rawTargets[0];
+      autoDoorState.samples.push({ x: t.x_mm, y: t.y_mm, ts: now });
+      if (autoDoorState.samples.length > 12) autoDoorState.samples.shift();
+      autoDoorState.lastSeenTs = now;
+      autoDoorState.sawTarget = true;
+    } else if (autoDoorState.sawTarget && now - autoDoorState.lastSeenTs >= 1500) {
+      const tail = autoDoorState.samples.slice(-5);
+      const xs = tail.map((p) => p.x);
+      const ys = tail.map((p) => p.y);
+      const pad = 350;
+      const xMin = Math.max(-6000, Math.min(...xs) - pad);
+      const xMax = Math.min(6000, Math.max(...xs) + pad);
+      const yMin = Math.max(0, Math.min(...ys) - pad);
+      const yMax = Math.min(7500, Math.max(...ys) + pad);
+
+      stopAutoDoorCalibration();
+      $("exitZoneEnabled").checked = true;
+      $("exitZoneFields").classList.remove("hidden");
+      $("exitXMin").value = xMin;
+      $("exitXMax").value = xMax;
+      $("exitYMin").value = yMin;
+      $("exitYMax").value = yMax;
+      $("configForm").requestSubmit();
+      showToast(`已自动确认门口区：X(${xMin}~${xMax}) Y(${yMin}~${yMax})`);
+      return;
+    }
+
+    if (now > autoDoorState.deadline) {
+      stopAutoDoorCalibration();
+      showToast("自动识别超时，请确保走出房门并完全离开雷达视野");
+    }
+  }
+
+  function stopAutoDoorCalibration() {
+    autoDoorState = null;
+    const btn = $("autoDoorBtn");
+    btn.classList.remove("btn-active");
+    btn.textContent = "🚪 自动识别门口";
+  }
+
+  if ($("autoDoorBtn")) {
+    $("autoDoorBtn").addEventListener("click", () => {
+      if (autoDoorState) {
+        stopAutoDoorCalibration();
+        showToast("已取消自动识别门口");
+        return;
+      }
+      autoDoorState = {
+        samples: [],
+        sawTarget: false,
+        lastSeenTs: Date.now(),
+        deadline: Date.now() + 20000,
+      };
+      const btn = $("autoDoorBtn");
+      btn.classList.add("btn-active");
+      btn.textContent = "⏳ 请走出房门...";
+      showToast("请在 20 秒内从屋内正常走出房门，系统将自动锁定门口位置");
+    });
+  }
+
+  if ($("captureDoorBtn")) {
+    $("captureDoorBtn").addEventListener("click", () => {
+      const rawTargets = (latestSnapshot && latestSnapshot.targets) || [];
+      if (!rawTargets.length) {
+        showToast("当前未检测到活动目标，请先走到门口稍微晃动再点此按钮");
+        return;
+      }
+      const t = rawTargets[0];
+      const half = 450;
+      $("exitZoneEnabled").checked = true;
+      $("exitZoneFields").classList.remove("hidden");
+      $("exitXMin").value = Math.max(-6000, t.x_mm - half);
+      $("exitXMax").value = Math.min(6000, t.x_mm + half);
+      $("exitYMin").value = Math.max(0, t.y_mm - half);
+      $("exitYMax").value = Math.min(7500, t.y_mm + half);
+      $("configForm").requestSubmit();
+      showToast(`已以 (${t.x_mm}, ${t.y_mm}) 为中心设为门口区`);
+    });
   }
 
   $("drawExitZoneBtn").addEventListener("click", () => {
     setDrawExitMode(!isDrawingExitZone);
+  });
+
+  if ($("heatmapToggleBtn")) {
+    $("heatmapToggleBtn").addEventListener("click", () => {
+      heatmapEnabled = !heatmapEnabled;
+      $("heatmapToggleBtn").classList.toggle("btn-active", heatmapEnabled);
+      if ($("heatmapClearBtn")) {
+        $("heatmapClearBtn").classList.toggle("hidden", !heatmapEnabled);
+        $("heatmapClearBtn").style.display = heatmapEnabled ? "" : "none";
+      }
+      showToast(heatmapEnabled ? "已开启房间活动热力图" : "已关闭活动热力图");
+    });
+  }
+
+  if ($("heatmapClearBtn")) {
+    $("heatmapClearBtn").addEventListener("click", () => {
+      clearHeatmap();
+      showToast("已清空活动热力图");
+    });
+  }
+
+  if ($("resetAnchorsBtn")) {
+    $("resetAnchorsBtn").addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/reset_anchors", { method: "POST" });
+        const data = await res.json();
+        showToast(data.message || "已重置人数统计");
+      } catch (_) {
+        showToast("重置失败");
+      }
+    });
+  }
+
+  $("targetCards").addEventListener("click", async (e) => {
+    const btn = e.target.closest(".remove-anchor-btn");
+    if (!btn) return;
+    const anchorId = Number(btn.dataset.anchorId);
+    if (!anchorId) return;
+    try {
+      const res = await fetch("/api/remove_anchor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ anchor_id: anchorId }),
+      });
+      const data = await res.json();
+      showToast(data.message || "已移除该锚点");
+    } catch (_) {
+      showToast("移除锚点失败");
+    }
   });
 
   window.addEventListener("keydown", (e) => {
@@ -815,11 +1204,14 @@
   });
 
   window.addEventListener("mousemove", (e) => {
-    if (!isDrawingExitZone || !dragStartPx) return;
+    if (!isDrawingExitZone) return;
     const rect = $("radarCanvas").getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (!dragStartPx && (x < 0 || x > rect.width || y < 0 || y > rect.height)) return;
     dragCurrentPx = {
-      x: Math.max(0, Math.min(rect.width, e.clientX - rect.left)),
-      y: Math.max(0, Math.min(rect.height, e.clientY - rect.top)),
+      x: Math.max(0, Math.min(rect.width, x)),
+      y: Math.max(0, Math.min(rect.height, y)),
     };
     if (latestSnapshot) drawRadar(latestSnapshot);
   });
@@ -862,9 +1254,21 @@
     $("roomZoneFields").classList.toggle("hidden", e.target.checked);
   });
 
-  $("exitZoneEnabled").addEventListener("change", (e) => {
-    $("exitZoneFields").classList.toggle("hidden", !e.target.checked);
+  $("exitZoneEnabled").addEventListener("change", () => {
+    syncExitModeUI();
   });
+
+  if ($("exitSide")) {
+    $("exitSide").addEventListener("change", () => {
+      syncExitModeUI();
+    });
+  }
+
+  if ($("strictDoorwayExit")) {
+    $("strictDoorwayExit").addEventListener("change", (e) => {
+      $("stationaryHoldSeconds").disabled = e.target.checked;
+    });
+  }
 
   $("refreshPortsBtn").addEventListener("click", () => {
     refreshPorts();
@@ -903,6 +1307,57 @@
     showToast("服务已安全停止");
   });
 
+  if ($("clutterCalibrateBtn")) {
+    $("clutterCalibrateBtn").addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/clutter_calibrate", { method: "POST" });
+        const data = await res.json();
+        showToast(data.message || "已启动空房底噪学习");
+      } catch (_) {
+        showToast("启动底噪学习失败");
+      }
+    });
+  }
+
+  if ($("clutterClearBtn")) {
+    $("clutterClearBtn").addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/clutter_clear", { method: "POST" });
+        const data = await res.json();
+        showToast(data.message || "已清除静态屏蔽点");
+      } catch (_) {
+        showToast("清除屏蔽点失败");
+      }
+    });
+  }
+
+  if ($("applyLearnedDoorBtn")) {
+    $("applyLearnedDoorBtn").addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/doorway_apply", { method: "POST" });
+        const data = await res.json();
+        if (data.ok && data.config) {
+          hydrateConfigForm(data.config);
+        }
+        showToast(data.message || "已应用自动学习的门口区");
+      } catch (_) {
+        showToast("应用门口区失败");
+      }
+    });
+  }
+
+  if ($("resetLearnedDoorBtn")) {
+    $("resetLearnedDoorBtn").addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/doorway_reset", { method: "POST" });
+        const data = await res.json();
+        showToast(data.message || "已重置门口学习样本");
+      } catch (_) {
+        showToast("重置失败");
+      }
+    });
+  }
+
   $("configForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const payload = {
@@ -920,6 +1375,8 @@
       wifi_fusion_enabled: $("wifiFusionEnabled").checked,
       wifi_trigger_db: Number($("wifiTriggerDb").value),
       exit_zone_enabled: $("exitZoneEnabled").checked,
+      exit_side: $("exitSide") ? $("exitSide").value : "zone",
+      exit_side_angle_deg: $("exitSideAngle") ? Number($("exitSideAngle").value) : 45,
       exit_zone: {
         x_min_mm: Number($("exitXMin").value),
         x_max_mm: Number($("exitXMax").value),
@@ -928,6 +1385,15 @@
       },
       exit_hold_seconds: Number($("exitHoldSeconds").value),
       stationary_hold_seconds: Number($("stationaryHoldSeconds").value),
+      strict_doorway_exit: false,
+      doorway_entry_conservation: $("doorwayEntryConservation")
+        ? $("doorwayEntryConservation").checked
+        : true,
+      kalman_enabled: $("kalmanEnabled") ? $("kalmanEnabled").checked : true,
+      mirror_x: $("mirrorX") ? $("mirrorX").checked : true,
+      mount_yaw_deg: $("mountYawDeg") ? Number($("mountYawDeg").value) : 0,
+      mount_offset_x_mm: $("mountOffsetX") ? Number($("mountOffsetX").value) : 0,
+      mount_offset_y_mm: $("mountOffsetY") ? Number($("mountOffsetY").value) : 0,
       webhook_url: $("webhookUrl").value.trim(),
     };
 
@@ -953,8 +1419,23 @@
     }
   });
 
+  function stepRadarAnimation(nowMs) {
+    if (!document.hidden && latestSnapshot) {
+      const dt = lastAnimTs ? Math.min(0.1, (nowMs - lastAnimTs) / 1000) : 0.016;
+      const factor = 1 - Math.exp(-dt * 14);
+      for (const a of animTargets.values()) {
+        a.rx += (a.tx - a.rx) * factor;
+        a.ry += (a.ty - a.ry) * factor;
+      }
+      drawRadar(latestSnapshot);
+    }
+    lastAnimTs = nowMs;
+    requestAnimationFrame(stepRadarAnimation);
+  }
+
   applyTheme(localStorage.getItem("ld2450_theme") || "dark");
   refreshPorts();
   fetchEvents();
   connectStream();
+  requestAnimationFrame(stepRadarAnimation);
 })();

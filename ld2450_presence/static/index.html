@@ -73,10 +73,12 @@
             </div>
             <div class="radar-header-right">
               <button id="drawExitZoneBtn" class="btn btn-ghost btn-sm" type="button" title="在雷达图上拖拽框选门口区域">⌖ 框选门口区</button>
+              <button id="heatmapToggleBtn" class="btn btn-ghost btn-sm" type="button" title="在雷达图上叠加历史活动热力图">🔥 热力图</button>
+              <button id="heatmapClearBtn" class="btn btn-ghost btn-sm hidden" type="button" title="清空当前累积的活动热力图" style="display:none;">清空热力</button>
+              <button id="resetAnchorsBtn" class="btn btn-ghost btn-sm" type="button" title="清空已累积的静止驻留锚点，重新统计当前人数">🧹 重置人数</button>
               <div class="legend">
-                <span><i class="lg-dot lg-t1"></i>目标1</span>
-                <span><i class="lg-dot lg-t2"></i>目标2</span>
-                <span><i class="lg-dot lg-t3"></i>目标3</span>
+                <span><i class="lg-dot" style="background:#38bdf8"></i>活动中</span>
+                <span><i class="lg-dot" style="background:#f59e0b"></i>静止保持</span>
                 <span><i class="lg-dot lg-exit"></i>门口区</span>
               </div>
             </div>
@@ -188,13 +190,47 @@
 
               <fieldset id="exitZoneFields" class="fieldset hidden">
                 <legend>门口离开区设置 (mm / 秒)</legend>
-                <div class="form-row two-col">
-                  <label class="field"><span>门口 X 左</span><input id="exitXMin" type="number" step="100" /></label>
-                  <label class="field"><span>门口 X 右</span><input id="exitXMax" type="number" step="100" /></label>
-                  <label class="field"><span>门口 Y 近</span><input id="exitYMin" type="number" step="100" /></label>
-                  <label class="field"><span>门口 Y 远</span><input id="exitYMax" type="number" step="100" /></label>
+                <label class="switch-row" style="margin-bottom: 10px;">
+                  <div class="switch-copy">
+                    <strong>仅从门口进出才加减人（人数守恒）</strong>
+                    <span>室内走动或盲区返回自动认领原人员，不凭空多出人</span>
+                  </div>
+                  <span class="switch">
+                    <input id="doorwayEntryConservation" type="checkbox" checked />
+                    <span class="slider"></span>
+                  </span>
+                </label>
+                <div class="form-row two-col" style="margin-bottom: 8px;">
+                  <label class="field">
+                    <span>出门判定方式</span>
+                    <select id="exitSide">
+                      <option value="left">仅从左侧扫描线离开（推荐）</option>
+                      <option value="right">仅从右侧扫描线离开</option>
+                      <option value="far">仅从远端边界离开</option>
+                      <option value="zone">自定义门口矩形框</option>
+                    </select>
+                  </label>
+                  <label id="exitAngleField" class="field">
+                    <span>扫描线触发角 (°)</span>
+                    <input id="exitSideAngle" type="number" step="1" min="15" max="58" value="45" />
+                  </label>
+                </div>
+                <div id="exitRectGroup">
+                  <div class="form-row two-col">
+                    <label class="field"><span>门口 X 左</span><input id="exitXMin" type="number" step="10" /></label>
+                    <label class="field"><span>门口 X 右</span><input id="exitXMax" type="number" step="10" /></label>
+                    <label class="field"><span>门口 Y 近</span><input id="exitYMin" type="number" step="10" /></label>
+                    <label class="field"><span>门口 Y 远</span><input id="exitYMax" type="number" step="10" /></label>
+                  </div>
+                  <div class="form-row" style="margin-top:8px;gap:8px;align-items:center;">
+                    <button id="applyLearnedDoorBtn" class="btn btn-ghost btn-sm" type="button">🚪 应用自动学习的门口</button>
+                    <button id="resetLearnedDoorBtn" class="btn btn-ghost btn-sm" type="button">重置学习</button>
+                  </div>
+                  <div id="doorwayLearnHint" class="header-hint" style="margin-top:4px;">门口自动学习：已采集 0 个进出样本（日常进出 3 次以上可自动锁定）</div>
+                </div>
+                <div class="form-row two-col" style="margin-top: 8px;">
                   <label class="field"><span>门口超时 (s)</span><input id="exitHoldSeconds" type="number" step="1" min="0" max="600" /></label>
-                  <label class="field"><span>室内保持 (s)</span><input id="stationaryHoldSeconds" type="number" step="5" min="1" max="7200" /></label>
+                  <label class="field"><span>室内保持 (s，最高72h)</span><input id="stationaryHoldSeconds" type="number" step="60" min="1" max="259200" /></label>
                 </div>
               </fieldset>
 
@@ -212,6 +248,37 @@
                   <input id="wifiTriggerDb" type="number" step="0.1" min="0.5" max="10.0" />
                 </label>
               </div>
+
+              <fieldset class="fieldset">
+                <legend>高精度滤波与安装校准</legend>
+                <label class="checkbox-field">
+                  <input id="kalmanEnabled" type="checkbox" checked />
+                  <span>启用 2D 卡尔曼滤波 + 跨帧防串号 + 分裂点去重</span>
+                </label>
+                <label class="checkbox-field">
+                  <input id="mirrorX" type="checkbox" checked />
+                  <span>雷达左右镜像翻转（修正 X 轴左右反向）</span>
+                </label>
+                <div class="form-row three-col">
+                  <label class="field">
+                    <span>偏航角 (°)</span>
+                    <input id="mountYawDeg" type="number" step="0.5" min="-45" max="45" value="0" />
+                  </label>
+                  <label class="field">
+                    <span>X 偏移 (mm)</span>
+                    <input id="mountOffsetX" type="number" step="10" min="-3000" max="3000" value="0" />
+                  </label>
+                  <label class="field">
+                    <span>Y 偏移 (mm)</span>
+                    <input id="mountOffsetY" type="number" step="10" min="-3000" max="3000" value="0" />
+                  </label>
+                </div>
+                <div class="form-row" style="margin-top:6px;gap:8px;align-items:center;">
+                  <button id="clutterCalibrateBtn" class="btn btn-ghost btn-sm" type="button">🎯 空房底噪学习 (6s)</button>
+                  <button id="clutterClearBtn" class="btn btn-ghost btn-sm" type="button">清除屏蔽点</button>
+                </div>
+                <div id="clutterStatusHint" class="header-hint" style="margin-top:4px;">静态干扰屏蔽点：0 个</div>
+              </fieldset>
 
               <label class="field">
                 <span>状态变化 Webhook URL（可选）</span>
@@ -263,6 +330,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=20261214g"></script>
 </body>
 </html>
